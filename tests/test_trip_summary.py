@@ -71,7 +71,7 @@ class TripSummaryTests(unittest.TestCase):
         rows = []
         for call in tables.call_args_list:
             data = call.args[0]
-            if data and len(data[0]) == 9:
+            if data and hasattr(data[0][0], "getPlainText") and data[0][0].getPlainText() == "日期":
                 rows.extend([[cell.getPlainText() for cell in row] for row in data[1:]])
         return {row[0]: row for row in rows}
 

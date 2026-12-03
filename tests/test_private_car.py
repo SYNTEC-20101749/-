@@ -68,12 +68,124 @@ class PrivateCarWidgetTests(unittest.TestCase):
         self.assertEqual([table.item(0, c).text() for c in (7, 8)], ["47", "70.50"])
         self.widget.add_row_button.click()
         self.assertEqual(table.rowCount(), 2)
-        self.assertTrue(all(table.item(1, c).text() == "" for c in range(11)))
+        self.assertEqual(table.item(1, 0).text(), "2026-07-22")
+        self.assertTrue(all(table.item(1, c).text() == "" for c in range(1, 11)))
         table.item(1, 5).setText("50")
         table.item(1, 6).setText("60")
         self.assertEqual(table.item(1, 8).text(), "15.00")
         self.assertEqual(table.item(0, 8).text(), "70.50")
         self.assertEqual(table.item(0, 9).text(), "88")
+
+    def test_add_row_inherits_last_row_date_not_current_selection(self):
+        table = self.widget.table
+        self.widget.user_edit.setText("默认使用者")
+        table.item(0, 0).setText("2026-11-28")
+        self.widget.add_row_button.click()
+        self.assertEqual(table.item(1, 0).text(), "2026-11-28")
+        self.assertTrue(table.item(1, 0).flags() & Qt.ItemIsEditable)
+        table.item(1, 0).setText("2026-11-29")
+        table.setCurrentCell(0, 2)
+        self.widget.add_row_button.click()
+        self.assertEqual(table.item(2, 0).text(), "2026-11-29")
+        self.assertEqual(table.item(2, 1).text(), "默认使用者")
+        self.assertTrue(all(table.item(2, col).text() == "" for col in range(2, 11)))
+        table.item(2, 0).setText("")
+        self.widget.add_row_button.click()
+        self.assertEqual(table.item(3, 0).text(), "")
+
+    def test_mouse_add_commits_active_date_editor_before_inheriting_date(self):
+        from PyQt5.QtTest import QTest
+        from PyQt5.QtWidgets import QDateEdit
+
+        self.widget.resize(1600, 600)
+        self.widget.show()
+        self.app.processEvents()
+        table = self.widget.table
+        table.editItem(table.item(0, 0))
+        self.app.processEvents()
+        editor = table.findChild(QDateEdit)
+        self.assertIsNotNone(editor)
+        editor.setDate(QDate(2026, 11, 28))
+        QTest.mouseClick(self.widget.add_row_button, Qt.LeftButton)
+        self.app.processEvents()
+        self.assertEqual(table.rowCount(), 2)
+        self.assertEqual(table.item(0, 0).text(), "2026-11-28")
+        self.assertEqual(table.item(1, 0).text(), "2026-11-28")
+        QTest.mouseClick(self.widget.remove_row_button, Qt.LeftButton)
+        self.app.processEvents()
+        self.assertEqual(table.rowCount(), 1)
+        self.assertFalse(self.widget.remove_row_button.isEnabled())
+
+    def test_remove_selected_middle_and_last_rows_preserves_surviving_data(self):
+        table = self.widget.table
+        for row, date, destination in ((0, "2026-11-28", "甲"), (1, "2026-11-29", "乙"), (2, "2026-11-30", "丙")):
+            if row:
+                self.widget.add_row()
+            table.item(row, 0).setText(date)
+            table.item(row, 2).setText(destination)
+        changes = []
+        self.widget.expenses_changed.connect(lambda: changes.append(True))
+        table.setCurrentCell(1, 2)
+        height = table.height()
+        self.widget.remove_row_button.click()
+        self.assertEqual(table.rowCount(), 2)
+        self.assertEqual([table.item(row, 2).text() for row in range(2)], ["甲", "丙"])
+        self.assertEqual(table.currentRow(), 1)
+        self.assertLess(table.height(), height)
+        self.assertEqual(len(changes), 1)
+        self.widget.remove_row_button.click()
+        self.assertEqual(table.rowCount(), 1)
+        self.assertEqual(table.item(0, 0).text(), "2026-11-28")
+        self.assertEqual(table.item(0, 2).text(), "甲")
+        self.assertFalse(self.widget.remove_row_button.isEnabled())
+        self.assertEqual(len(changes), 2)
+        self.widget.add_row()
+        self.assertEqual(table.item(1, 0).text(), "2026-11-28")
+
+    def test_remove_last_remaining_row_is_blocked_without_clearing_values(self):
+        table = self.widget.table
+        table.item(0, 0).setText("2026-11-28")
+        table.item(0, 5).setText("112")
+        table.item(0, 6).setText("332")
+        original = [table.item(0, col).text() for col in range(11)]
+        self.assertFalse(self.widget.remove_row_button.isEnabled())
+        self.widget.remove_row_button.click()
+        self.widget.remove_row()
+        self.assertEqual(table.rowCount(), 1)
+        self.assertEqual([table.item(0, col).text() for col in range(11)], original)
+
+    def test_remove_without_selection_does_nothing_and_clear_resets_button(self):
+        self.widget.add_row()
+        table = self.widget.table
+        self.assertTrue(self.widget.remove_row_button.isEnabled())
+        table.clearSelection()
+        self.assertFalse(self.widget.remove_row_button.isEnabled())
+        self.widget.remove_row()
+        self.assertEqual(table.rowCount(), 2)
+        table.setCurrentCell(0, 0)
+        self.assertTrue(self.widget.remove_row_button.isEnabled())
+        self.widget.clear_rows()
+        self.assertEqual(table.rowCount(), 1)
+        self.assertFalse(self.widget.remove_row_button.isEnabled())
+        self.assertEqual(table.item(0, 0).text(), "")
+
+    def test_inherited_date_only_spare_row_is_ignored_but_manual_incomplete_rows_fail(self):
+        table = self.widget.table
+        self.widget.user_edit.setText("默认使用者")
+        for col, value in ((0, "2026-11-28"), (5, "112"), (6, "332")):
+            table.item(0, col).setText(value)
+        self.widget.add_row()
+        self.assertEqual(table.item(1, 0).text(), "2026-11-28")
+        self.assertEqual(len(self.widget.collect_rows(strict=True)), 1)
+        self.assertEqual(self.widget.collect_daily_totals(strict=True), {"2026-11-28": (330.0, 0.0)})
+        self.assertEqual(self.widget.collect_daily_mileage(strict=True), {"2026-11-28": 220.0})
+        table.item(1, 2).setText("尚未填完的行程")
+        with self.assertRaises(ValueError):
+            self.widget.collect_rows(strict=True)
+        table.item(1, 2).setText("")
+        table.item(1, 0).setText("2026-11-29")
+        with self.assertRaises(ValueError):
+            self.widget.collect_rows(strict=True)
 
     def test_edit_clear_error_and_recover(self):
         table = self.widget.table
@@ -89,6 +201,36 @@ class PrivateCarWidgetTests(unittest.TestCase):
         table.item(0, 6).setText("44165")
         self.assertEqual(table.item(0, 8).text(), "70.50")
         self.assertNotIn("不能小于", table.item(0, 6).toolTip())
+
+    def test_daily_mileage_preserves_three_decimals_and_zero_without_changing_costs(self):
+        table = self.widget.table
+        for row, date, start, end in (
+            (0, "2026-10-23", "100", "100.001"),
+            (1, "2026-10-23", "100.001", "100.003"),
+            (2, "2026-10-24", "20", "20"),
+        ):
+            if row:
+                self.widget.add_row()
+            for col, value in ((0, date), (5, start), (6, end)):
+                table.item(row, col).setText(value)
+        self.assertEqual(self.widget.collect_daily_mileage(), {"2026-10-23": 0.003, "2026-10-24": 0.0})
+        self.assertEqual(self.widget.collect_daily_mileage(strict=True), self.widget.collect_daily_mileage())
+        # 每笔补贴仍按分四舍五入，绝不通过金额反推里程。
+        self.assertEqual(self.widget.collect_daily_totals(), {"2026-10-23": (0.0, 0.0), "2026-10-24": (0.0, 0.0)})
+
+    def test_live_mileage_only_requires_valid_date_and_odometer_readings(self):
+        table = self.widget.table
+        for col, value in ((0, "2026-10-23"), (5, "10"), (6, "80"), (3, "未填完"), (9, "NaN"), (10, "-")):
+            table.item(0, col).setText(value)
+        self.assertEqual(self.widget.collect_daily_mileage(), {"2026-10-23": 70.0})
+        with self.assertRaises(ValueError):
+            self.widget.collect_daily_mileage(strict=True)
+        for col, value in ((0, "bad-date"), (6, ""), (6, "1")):
+            with self.subTest(col=col, value=value):
+                old = table.item(0, col).text()
+                table.item(0, col).setText(value)
+                self.assertEqual(self.widget.collect_daily_mileage(), {})
+                table.item(0, col).setText(old)
 
     def test_license_plate_is_remembered_by_new_settings_instance(self):
         self.widget.plate_edit.setText("苏U930FQ")
@@ -213,11 +355,15 @@ class PrivateCarWidgetTests(unittest.TestCase):
         self.app.processEvents()
         self.assertTrue(window.private_car_widget.isVisible())
         window.private_car_widget.table.item(0, 1).setText("李伟")
+        window.private_car_widget.add_row()
+        self.assertTrue(window.private_car_widget.remove_row_button.isEnabled())
         window._set_busy(True)
         self.assertFalse(window.private_car_checkbox.isEnabled())
         self.assertFalse(window.private_car_widget.isEnabled())
+        self.assertFalse(window.private_car_widget.remove_row_button.isEnabled())
         window._set_busy(False)
         self.assertTrue(window.private_car_widget.isEnabled())
+        self.assertTrue(window.private_car_widget.remove_row_button.isEnabled())
         window.private_car_checkbox.click()
         self.assertFalse(window.private_car_widget.isVisible())
         window.private_car_checkbox.click()

@@ -128,6 +128,12 @@ class PrivateCarWidget(QGroupBox):
         self.add_row_button.setProperty("role", "accent")
         self.add_row_button.clicked.connect(self.add_row)
         heading.addWidget(self.add_row_button)
+        self.remove_row_button = QPushButton("删除选中行")
+        self.remove_row_button.setProperty("role", "danger")
+        self.remove_row_button.setToolTip("删除所选单元格所在行，至少保留一行。")
+        self.remove_row_button.setEnabled(False)
+        self.remove_row_button.clicked.connect(self.remove_row)
+        heading.addWidget(self.remove_row_button)
         layout.addLayout(heading)
 
         self.table = QTableWidget(0, 11)
@@ -156,8 +162,9 @@ class PrivateCarWidget(QGroupBox):
         self.table.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
         header.sectionResized.connect(self._fit_table_height)
         self.table.cellChanged.connect(self._on_cell_changed)
+        self.table.itemSelectionChanged.connect(self._update_row_buttons)
         layout.addWidget(self.table)
-        self.note_label = QLabel("补贴＝行驶里程×1.5元/公里，仅同步至上方相同日期，不自动新增日期行。对应日期的过路费以本表为准，不重复叠加发票；停车费仅导出到私车Excel。")
+        self.note_label = QLabel("补贴＝行驶里程×1.5元/公里，补贴和里程仅同步至上方相同日期，不自动新增日期行；里程不计入金额总计。对应日期的过路费以本表为准，不重复叠加发票；停车费仅导出到私车Excel。")
         self.note_label.setWordWrap(True)
         layout.addWidget(self.note_label)
         self.add_row()
@@ -208,6 +215,7 @@ class PrivateCarWidget(QGroupBox):
 
     def add_row(self) -> None:
         row = self.table.rowCount()
+        previous_date = self.table.item(row - 1, 0).text().strip() if row else ""
         was_blocked = self.table.blockSignals(True)
         try:
             self.table.insertRow(row)
@@ -217,8 +225,10 @@ class PrivateCarWidget(QGroupBox):
                     7: "自动计算：结束里程－出发里程（公里）", 8: "自动计算：行驶里程×1.5元",
                     9: "手动填写过路（桥）费", 10: "手动填写停车费"}
             for column in range(self.table.columnCount()):
-                value = self.user_edit.text().strip() if column == 1 else ""
+                value = previous_date if column == 0 else self.user_edit.text().strip() if column == 1 else ""
                 item = QTableWidgetItem(value)
+                if column == 0 and row:
+                    item.setData(Qt.UserRole, previous_date)
                 if column == 1:
                     item.setData(Qt.UserRole, value)
                 item.setToolTip(tips[column])
@@ -231,6 +241,27 @@ class PrivateCarWidget(QGroupBox):
             self.table.blockSignals(was_blocked)
         self.table.setCurrentCell(row, 0)
         self._fit_table_height()
+        self._update_row_buttons()
+
+    def _update_row_buttons(self) -> None:
+        self.remove_row_button.setEnabled(self.table.rowCount() > 1 and bool(self.table.selectedItems()))
+
+    def remove_row(self) -> None:
+        """删除选中单元格所在行，最后一行（含已填写数据）不可删除。"""
+        row = self.table.currentRow()
+        if self.table.rowCount() <= 1 or row < 0 or not self.table.selectedItems():
+            return
+        column = max(self.table.currentColumn(), 0)
+        was_blocked = self.table.blockSignals(True)
+        try:
+            self.table.removeRow(row)
+            self.table.setCurrentCell(min(row, self.table.rowCount() - 1), column)
+        finally:
+            self.table.blockSignals(was_blocked)
+        self._fit_table_height()
+        self._update_row_buttons()
+        # 立即重算按日补贴/里程/过路费，并使旧Excel打印引用失效。
+        self.expenses_changed.emit()
 
     def clear_rows(self) -> None:
         """取消使用时丢弃全部行程，保留已记忆的车牌/默认使用者及一条空行。"""
@@ -263,11 +294,15 @@ class PrivateCarWidget(QGroupBox):
         self.expenses_changed.emit()
 
     def collect_rows(self, *, strict: bool = False) -> list[list[str]]:
-        """忽略仅含默认姓名的空行；确认时拒绝无日期、无效金额及不完整里程。"""
+        """忽略仅含默认姓名/继承日期的备用行；确认时校验实际填写的行。"""
         rows = []
         for row in range(self.table.rowCount()):
             values = [self.table.item(row, col).text().strip() for col in range(11)]
             if not any(value for col, value in enumerate(values) if col != 1):
+                continue
+            if (self.table.item(row, 0).data(Qt.UserRole) == values[0]
+                    and not any(value for col, value in enumerate(values) if col not in (0, 1))):
+                # 只自动带入日期的新增行不代表已填写行程，不阻挡已有行导出。
                 continue
             try:
                 date = QDate.fromString(values[0], "yyyy-MM-dd")
@@ -315,3 +350,21 @@ class PrivateCarWidget(QGroupBox):
             subsidy, toll = totals.get(values[0], (Decimal("0"), Decimal("0")))
             totals[values[0]] = (subsidy + Decimal(values[8] or "0"), toll + Decimal(values[9] or "0"))
         return {date: (float(subsidy), float(toll)) for date, (subsidy, toll) in totals.items()}
+
+    def collect_daily_mileage(self, *, strict: bool = False) -> dict[str, float]:
+        """按有效日期累加使用里程，保留三位小数，与费用元组独立。"""
+        rows = self.collect_rows(strict=True) if strict else [
+            [self.table.item(row, col).text().strip() for col in range(11)]
+            for row in range(self.table.rowCount())
+        ]
+        totals: dict[str, Decimal] = {}
+        for values in rows:
+            date = QDate.fromString(values[0], "yyyy-MM-dd")
+            if not date.isValid() or date.toString("yyyy-MM-dd") != values[0]:
+                continue
+            distance, _, error = calculate_private_car_cost(values[5], values[6])
+            if error or not distance:
+                continue
+            # 重新按读数计算，避免从补贴金额反推时丢失四舍五入前的里程。
+            totals[values[0]] = totals.get(values[0], Decimal("0")) + Decimal(distance)
+        return {date: float(distance) for date, distance in totals.items()}

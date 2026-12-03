@@ -139,6 +139,8 @@ class InvoiceOrganizeResult:
     private_car_daily_totals: dict[str, tuple[float, float]] = field(default_factory=dict)
     # 当前已生成的私车Excel，专供一键打印，不写入原始发票JSON。
     private_car_excel: str = ""
+    # 同日私车使用里程（公里）单独存储，仅展示，不参与任何金额计算/原发票JSON。
+    private_car_daily_mileage: dict[str, float] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, object]:
         return {

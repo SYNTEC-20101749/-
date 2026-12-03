@@ -103,7 +103,7 @@ def append_print_archive(
     target_path = archive_path or get_default_archive_path(result.source_directory)
     if target_path.exists():
         target_path.unlink()
-    headers = ARCHIVE_HEADERS + (["私车公用补贴"] if result.private_car_daily_totals else [])
+    headers = ARCHIVE_HEADERS + (["私车公用补贴"] if result.private_car_daily_totals else []) + ["私车公用里程（公里）"]
     workbook, worksheet = _ensure_workbook(target_path, headers)
     start_date, end_date = _get_trip_date_range(result)
     summary_issues, unassigned_issues = collect_summary_issues(result)
@@ -133,6 +133,7 @@ def append_print_archive(
             _get_ride_hailing_interval_notes(result),
             "；".join(dict.fromkeys(issue_messages)),
         ] + ([round(sum(value[0] for value in result.private_car_daily_totals.values()), 2)] if result.private_car_daily_totals else [])
+        + [round(sum(result.private_car_daily_mileage.values()), 3)]
     )
 
     issue_column_mapping = {

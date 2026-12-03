@@ -41,6 +41,11 @@ def format_money(value: float) -> str:
     return f"{value:.2f}"
 
 
+def format_mileage(value: float) -> str:
+    """公里保留最多三位小数，整数及初始值不带小数点。"""
+    return f"{value:.3f}".rstrip("0").rstrip(".")
+
+
 def parse_money_text(value: str) -> float:
     text = value.strip().replace(",", "")
     if not text:
@@ -592,9 +597,17 @@ def export_summary_sheet(
         daily_rows[0].insert(3, "私车公用补贴")
         for row, item in zip(daily_rows[1:], daily_breakdown):
             amount = result.private_car_daily_totals.get(item.issue_date, (0.0, 0.0))[0]
-            row.insert(3, format_money(amount) if amount else "")
+            row.insert(3, format_money(amount))
         daily_rows[-2].insert(3, format_money(sum(value[0] for value in result.private_car_daily_totals.values())))
         daily_rows[-1].insert(3, "")
+    # 无私车明细时仍显示0公里。此列只展示使用里程，不改任何金额或总计。
+    mileage_column = 4 if has_private_car else 3
+    daily_rows[0].insert(mileage_column, "私车公用里程（公里）")
+    for row, item in zip(daily_rows[1:], daily_breakdown):
+        row.insert(mileage_column, format_mileage(result.private_car_daily_mileage.get(item.issue_date, 0.0)))
+    mileage_total = sum(result.private_car_daily_mileage.get(date, 0.0) for date in {item.issue_date for item in daily_breakdown})
+    daily_rows[-2].insert(mileage_column, format_mileage(mileage_total))
+    daily_rows[-1].insert(mileage_column, "")
     subtotal_row_index = len(daily_breakdown) + 1
 
     daily_table_style = _build_table_style()
@@ -611,8 +624,8 @@ def export_summary_sheet(
         "lodging_tax_total": 5,
         "lodging_public_total": 4,
     }
-    if has_private_car:
-        summary_column_indexes = {key: index + (1 if index >= 3 else 0) for key, index in summary_column_indexes.items()}
+    inserted_columns = 2 if has_private_car else 1
+    summary_column_indexes = {key: index + (inserted_columns if index >= 3 else 0) for key, index in summary_column_indexes.items()}
     if unassigned_issues:
         daily_rows[-2][-1] = f"未归类异常：{len(unassigned_issues)} 项（详见明细列表）"
 
@@ -651,7 +664,7 @@ def export_summary_sheet(
         daily_table_flowables.append(
             Table(
                 chunk_rows,
-                colWidths=([42, 44, 44, 48, 38, 44, 36, 36, 44, 90] if has_private_car else [42, 48, 48, 42, 48, 42, 42, 48, 96]),
+                colWidths=([50, 44, 44, 48, 50, 40, 46, 36, 36, 46, 99] if has_private_car else [50, 48, 48, 50, 42, 48, 42, 42, 48, 121]),
                 style=chunk_style,
             )
         )

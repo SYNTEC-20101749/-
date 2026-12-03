@@ -57,10 +57,12 @@ from invoice_desktop.private_car import PrivateCarWidget
 from invoice_desktop.private_car_export import export_private_car_excel
 from invoice_desktop.release_updates import RELEASES_URL, ReleaseUpdateCheck
 from invoice_desktop.secrets_store import protect_secret, unprotect_secret
+from invoice_desktop.trip_subsidy import TripSubsidySettings, TripSubsidySettingsDialog
 from python_recognizer.types import InvoiceDateSummary, InvoiceOrganizeResult, InvoiceOrganizeSummary
 from python_recognizer.workflow import (
     apply_organize_result,
     collect_summary_issues,
+    format_mileage,
     parse_money_text,
     export_summary_sheet,
     organize_invoice_directory,
@@ -72,8 +74,8 @@ WARNING_TEXT_COLOR = QColor("#C62828")
 NORMAL_ROW_COLOR = QColor("#FFFFFF")
 SUBTOTAL_ROW_COLOR = QColor("#E8F5E9")
 SUBSIDY_HEADER_COLOR = QColor("#2F6F98")
-APP_VERSION = "1.0.16"
-APP_RELEASE_DATE = "2026-10-24"
+APP_VERSION = "1.0.17"
+APP_RELEASE_DATE = "2026-12-03"
 DEFAULT_PUBLIC_DISK_ADDRESS = r"\\18.18.1.2"
 PUBLIC_DISK_UPLOAD_DIRECTORY_SETTING = "publicDisk/uploadDirectory"
 TRIP_FORM_URL = "https://scloud.syntecclub.com/LoginForm.aspx"
@@ -88,11 +90,24 @@ UI_CONFIG_FILE_NAME = "ui_config.txt"
 MAIL_FETCH_BUTTON_VISIBILITY_CONFIG_NAME = "show_mail_fetch_button"
 SUMMARY_ENTRY_TEXT = "填写补贴/出租车/\n地铁/私车公用"
 SUMMARY_COLLAPSE_TEXT = "收起补贴/出租车/\n地铁/私车公用"
+TRIP_SUBSIDY_COLUMN = 10
 # 保持原有费用列的逻辑索引，将新增列在视觉上移动到出租车费用之后。
 PRIVATE_CAR_SUMMARY_COLUMN = 11
+PRIVATE_CAR_MILEAGE_COLUMN = 12
 VERSION_UPDATES = [
     (
-        "v1.0.16（2026-10-24，当前版本）",
+        "v1.0.17（2026-12-03，当前版本）",
+        [
+            "修复住宿发票地址含高铁、铁路等文字时误判为火车票的问题，保留住宿专票金额和税额识别。",
+            "私车公用补贴初始显示0，新增按日期自动同步的使用里程及小计；里程不计入任何金额计算。",
+            "汇总清单PDF与Excel归档增加私车公用里程，保留最多三位小数。",
+            "私车表新增删除选中行，最少保留一行；新增行自动带入上一行日期，可继续修改。",
+            "新增补贴金额设定：首次默认勾选自动填入，工作日250元、假日600元；金额及勾选状态可修改并记忆。",
+            "出差补贴仍可在表格中手动修改或清零；设置变更只更新自动金额，已手动填写的金额不被覆盖。",
+        ],
+    ),
+    (
+        "v1.0.16（2026-10-24）",
         [
             "启动后无需先分析发票，即可填写私车公用行程并单独生成 Excel。",
             "独立导出前可选择保存文件夹，并记忆上次成功保存的位置；取消选择不会生成文件。",
@@ -785,6 +800,7 @@ class MainWindow(QMainWindow):
         self.manual_summary_source_directory = str(Path.home() / "Desktop" / "手动汇总")
         self.manual_output_directory = str(Path.home() / "Desktop" / "手动汇总清单输出")
         self.settings = QSettings("SYNTEC", "InvoiceManager")
+        self.trip_subsidy_settings = TripSubsidySettings.load(self.settings)
         saved_directory = str(self.settings.value(HOME_SOURCE_DIRECTORY_SETTING, "") or "").strip()
         self.selected_directory = (
             saved_directory
@@ -794,6 +810,7 @@ class MainWindow(QMainWindow):
         self.selected_printer_name = self._load_selected_printer_name()
         self.reimbursement_blink_enabled = self._is_reimbursement_blink_enabled()
         self.date_manual_values: dict[str, tuple[str, float, float]] = {}
+        self.date_subsidy_automatic: dict[str, bool] = {}
         self.updating_date_table = False
         self.reminder_blink_state = True
         self.reminder_blink_timer = QTimer(self)
@@ -1223,11 +1240,24 @@ class MainWindow(QMainWindow):
         group = QGroupBox("按日期汇总")
         layout = QVBoxLayout(group)
 
-        self.date_table = QTableWidget(0, 12)
+        settings_row = QHBoxLayout()
+        settings_row.addStretch(1)
+        self.trip_subsidy_settings_button = QPushButton("补贴金额设定")
+        self.trip_subsidy_settings_button.setProperty("role", "accent")
+        self.trip_subsidy_settings_button.setStyleSheet("font-size: 14px; min-height: 24px; padding: 2px 10px;")
+        self.trip_subsidy_settings_button.setAutoDefault(False)
+        self.trip_subsidy_settings_button.setDefault(False)
+        self.trip_subsidy_settings_button.setToolTip("设定是否自动填入出差补贴，以及工作日和假日的默认金额。")
+        self.trip_subsidy_settings_button.clicked.connect(self.show_trip_subsidy_settings)
+        settings_row.addWidget(self.trip_subsidy_settings_button)
+        layout.addLayout(settings_row)
+
+        self.date_table = QTableWidget(0, 13)
         self.date_table.setHorizontalHeaderLabels(
-            ["日期", "假别", "大众运输", "出租车费用", "过路费", "住宿不含税", "住宿税额", "住宿（普票全额）", "住宿合计", "在途", "出差补贴", "私车公用补贴"]
+            ["日期", "假别", "大众运输", "出租车费用", "过路费", "住宿不含税", "住宿税额", "住宿（普票全额）", "住宿合计", "在途", "出差补贴", "私车公用补贴", "私车公用里程\n（公里）"]
         )
         self.date_table.horizontalHeader().moveSection(PRIVATE_CAR_SUMMARY_COLUMN, 4)
+        self.date_table.horizontalHeader().moveSection(self.date_table.horizontalHeader().visualIndex(PRIVATE_CAR_MILEAGE_COLUMN), 5)
         self.date_table.horizontalHeaderItem(10).setForeground(QBrush(SUBSIDY_HEADER_COLOR))
         self.date_table.setEditTriggers(QTableWidget.DoubleClicked | QTableWidget.EditKeyPressed | QTableWidget.AnyKeyPressed)
         self.date_table.setSelectionBehavior(QTableWidget.SelectRows)
@@ -1268,6 +1298,20 @@ class MainWindow(QMainWindow):
         confirm_row.addWidget(self.confirm_subsidy_button)
         layout.addLayout(confirm_row)
         return group
+
+    def show_trip_subsidy_settings(self) -> None:
+        # 先提交表格中尚未失焦的手动金额，避免保存设置时将其覆盖。
+        self._commit_date_table_editor()
+        dialog = TripSubsidySettingsDialog(self.trip_subsidy_settings, self)
+        if dialog.exec_() == QDialog.Accepted:
+            self._apply_trip_subsidy_settings(dialog.values())
+        dialog.deleteLater()
+
+    def _apply_trip_subsidy_settings(self, values: TripSubsidySettings) -> None:
+        values.save(self.settings)
+        self.trip_subsidy_settings = values
+        self._refresh_date_totals()
+        self.status_bar.showMessage("补贴金额设定已保存，请点击“确认补贴/出租车”更新汇总文件。")
 
     def _build_detail_group(self) -> QGroupBox:
         group = QGroupBox("发票明细")
@@ -1660,7 +1704,12 @@ class MainWindow(QMainWindow):
         insert_row = self._date_data_row_count()
         self.date_table.insertRow(insert_row)
         for column_index, value in enumerate(self._build_empty_manual_row_values()):
-            self.date_table.setItem(insert_row, column_index, self._build_date_table_item(value, editable=self._is_date_table_column_editable(column_index)))
+            cell_item = (
+                self._build_trip_subsidy_item(value, automatic=True)
+                if column_index == TRIP_SUBSIDY_COLUMN
+                else self._build_date_table_item(value, editable=self._is_date_table_column_editable(column_index))
+            )
+            self.date_table.setItem(insert_row, column_index, cell_item)
         self.updating_date_table = False
         self._refresh_date_totals()
         self.date_table.setCurrentCell(insert_row, 0)
@@ -1702,6 +1751,7 @@ class MainWindow(QMainWindow):
             if has_result:
                 result = self._build_manual_summary_result(self._collect_manual_summary_rows()) if self.manual_summary_mode else deepcopy(self.current_result)
                 result.private_car_daily_totals = self._matched_private_car_totals()
+                result.private_car_daily_mileage = self._matched_private_car_mileage()
                 source_directory, output_directory = result.source_directory, result.output_directory
             else:
                 # 独立私车导出不伪造发票结果，也不向日期汇总表插入任何行。
@@ -2061,6 +2111,7 @@ class MainWindow(QMainWindow):
         self.print_button.setEnabled(not busy)
         self.print_summary_button.setEnabled(not busy)
         self.toggle_date_summary_button.setEnabled(not busy)
+        self.trip_subsidy_settings_button.setEnabled(not busy)
         self.confirm_subsidy_button.setEnabled(not busy)
         self.add_date_row_button.setEnabled(not busy and self.manual_summary_mode)
         self.remove_date_row_button.setEnabled(not busy and self.manual_summary_mode and self._date_data_row_count() > 0)
@@ -2083,6 +2134,7 @@ class MainWindow(QMainWindow):
         self.manual_summary_button.setText("退出手动汇总" if self.manual_summary_mode else "手动填写汇总")
         self.manual_summary_button.setEnabled(is_idle)
         self.printer_button.setEnabled(is_idle)
+        self.trip_subsidy_settings_button.setEnabled(is_idle)
         self.print_button.setEnabled(is_idle and has_applied_result)
         self.print_summary_button.setEnabled(is_idle and has_applied_result)
         self.confirm_subsidy_button.setEnabled(is_idle and (has_applied_result or self.private_car_checkbox.isChecked()))
@@ -2103,6 +2155,7 @@ class MainWindow(QMainWindow):
         self.standalone_private_car_excel = ""
         self.manual_summary_mode = False
         self.date_manual_values = {}
+        self.date_subsidy_automatic = {}
         self.date_table.setRowCount(0)
         self.table.setRowCount(0)
         self.date_summary_group.hide()
@@ -2124,10 +2177,15 @@ class MainWindow(QMainWindow):
         self.date_table.setRowCount(len(rows) + 2)
 
         for row_index, item in enumerate(rows):
-            travel_in_transit, taxi_amount, subsidy_amount = self.date_manual_values.get(item.issue_date, ("", 0.0, 0.0))
+            day_type = self._get_day_type(item.issue_date)
+            has_saved_values = item.issue_date in self.date_manual_values
+            automatic = not has_saved_values or self.date_subsidy_automatic.get(item.issue_date, False)
+            travel_in_transit, taxi_amount, subsidy_amount = self.date_manual_values.get(
+                item.issue_date, ("", 0.0, self._default_trip_subsidy(day_type))
+            )
             values = [
                 item.issue_date,
-                self._get_day_type(item.issue_date),
+                day_type,
                 f"{item.transport_total:.2f}",
                 f"{taxi_amount:.2f}" if taxi_amount else "",
                 f"{item.toll_total:.2f}",
@@ -2136,11 +2194,16 @@ class MainWindow(QMainWindow):
                 f"{item.lodging_public_total:.2f}",
                 f"{item.lodging_total:.2f}",
                 travel_in_transit,
-                f"{subsidy_amount:.2f}" if subsidy_amount else "",
-                "",
+                f"{subsidy_amount:.2f}",
+                "0.00",
+                "0",
             ]
             for column_index, value in enumerate(values):
-                cell_item = self._build_date_table_item(value, editable=self._is_date_table_column_editable(column_index))
+                cell_item = (
+                    self._build_trip_subsidy_item(value, automatic=automatic)
+                    if column_index == TRIP_SUBSIDY_COLUMN
+                    else self._build_date_table_item(value, editable=self._is_date_table_column_editable(column_index))
+                )
                 column_key = next((key for key, index in summary_column_indexes.items() if index == column_index), "")
                 issues = summary_issues.get((item.issue_date, column_key), []) if column_key else []
                 if issues:
@@ -2160,7 +2223,12 @@ class MainWindow(QMainWindow):
         self.updating_date_table = True
         self.date_table.setRowCount(3)
         for column_index, value in enumerate(self._build_empty_manual_row_values()):
-            self.date_table.setItem(0, column_index, self._build_date_table_item(value, editable=self._is_date_table_column_editable(column_index)))
+            cell_item = (
+                self._build_trip_subsidy_item(value, automatic=True)
+                if column_index == TRIP_SUBSIDY_COLUMN
+                else self._build_date_table_item(value, editable=self._is_date_table_column_editable(column_index))
+            )
+            self.date_table.setItem(0, column_index, cell_item)
         for row_index in range(1, 3):
             for column_index in range(self.date_table.columnCount()):
                 self.date_table.setItem(row_index, column_index, self._build_date_table_item("", editable=False, summary=True))
@@ -2169,7 +2237,9 @@ class MainWindow(QMainWindow):
 
     def _build_empty_manual_row_values(self) -> list[str]:
         current_date = datetime.now().strftime("%Y-%m-%d")
-        return [current_date, self._get_day_type(current_date), "", "", "", "", "", "", "", "", "", ""]
+        day_type = self._get_day_type(current_date)
+        subsidy = self._default_trip_subsidy(day_type)
+        return [current_date, day_type, "", "", "", "", "", "", "", "", f"{subsidy:.2f}", "0.00", "0"]
 
     def _focus_first_manual_cell(self) -> None:
         if self._date_data_row_count() == 0:
@@ -2190,8 +2260,15 @@ class MainWindow(QMainWindow):
             item.setForeground(QBrush(QColor("#5F4832")))
         return item
 
+    def _build_trip_subsidy_item(self, value: str, *, automatic: bool) -> QTableWidgetItem:
+        item = self._build_date_table_item(value, editable=True)
+        # 状态随单元格保留，新增/删除日期行不会错位或覆盖其他行的手动金额。
+        item.setData(Qt.UserRole, automatic)
+        item.setToolTip("默认金额取自右上方“补贴金额设定”；未开启自动填入时默认0。可手动修改，修改后不再自动覆盖。")
+        return item
+
     def _is_date_table_column_editable(self, column_index: int) -> bool:
-        if column_index == PRIVATE_CAR_SUMMARY_COLUMN:
+        if column_index in {PRIVATE_CAR_SUMMARY_COLUMN, PRIVATE_CAR_MILEAGE_COLUMN}:
             return False
         if self.manual_summary_mode:
             return column_index in {0, 2, 3, 4, 5, 6, 7, 8, 9, 10}
@@ -2214,6 +2291,7 @@ class MainWindow(QMainWindow):
 
     def _sync_date_manual_values(self) -> None:
         values: dict[str, tuple[str, float, float]] = {}
+        automatic_values: dict[str, bool] = {}
         for row_index in range(self._date_data_row_count()):
             date_item = self.date_table.item(row_index, 0)
             travel_item = self.date_table.item(row_index, 9)
@@ -2223,6 +2301,9 @@ class MainWindow(QMainWindow):
             travel_in_transit = travel_item.text().strip() if travel_item is not None else ""
             taxi_amount = self._parse_date_table_money(row_index, 3)
             subsidy_amount = self._parse_date_table_money(row_index, 10)
+            subsidy_item = self.date_table.item(row_index, TRIP_SUBSIDY_COLUMN)
+            is_automatic = subsidy_item is not None and subsidy_item.data(Qt.UserRole) is True
+            automatic_values[issue_date] = automatic_values.get(issue_date, True) and is_automatic
             existing_travel, existing_taxi, existing_subsidy = values.get(issue_date, ("", 0.0, 0.0))
             combined_travel = "；".join(part for part in [existing_travel, travel_in_transit] if part)
             values[issue_date] = (
@@ -2231,6 +2312,7 @@ class MainWindow(QMainWindow):
                 round(existing_subsidy + subsidy_amount, 2),
             )
         self.date_manual_values = values
+        self.date_subsidy_automatic = automatic_values
 
     def _refresh_date_totals(self) -> None:
         if self.updating_date_table or self.date_table.rowCount() < 2:
@@ -2238,17 +2320,21 @@ class MainWindow(QMainWindow):
 
         self.updating_date_table = True
         self._apply_private_car_totals()
-        self._sync_date_manual_values()
 
         data_row_count = self._date_data_row_count()
         for row_index in range(data_row_count):
             date_item = self.date_table.item(row_index, 0)
             date_value = date_item.text().strip() if date_item is not None else ""
+            day_type = self._get_day_type(date_value)
             self.date_table.setItem(
                 row_index,
                 1,
-                self._build_date_table_item(self._get_day_type(date_value), editable=False),
+                self._build_date_table_item(day_type, editable=False),
             )
+            subsidy_item = self.date_table.item(row_index, TRIP_SUBSIDY_COLUMN)
+            if subsidy_item is not None and subsidy_item.data(Qt.UserRole) is True:
+                subsidy_item.setText(f"{self._default_trip_subsidy(day_type):.2f}")
+        self._sync_date_manual_values()
         subtotal_row = data_row_count
         total_row = data_row_count + 1
         money_totals = [
@@ -2264,6 +2350,8 @@ class MainWindow(QMainWindow):
         grand_total = round(transport_subtotal + money_totals[2] + money_totals[6] + combined_subsidy_total, 2)
         private_subsidy_total = round(sum(self._parse_date_table_money(row, PRIVATE_CAR_SUMMARY_COLUMN) for row in range(data_row_count)), 2)
         grand_total = round(grand_total + private_subsidy_total, 2)
+        # 里程独立小计，不经金额解析（按分舍入），也不加入grand_total。
+        private_mileage_total = sum(self._matched_private_car_mileage().values())
 
         subtotal_values = [
             "小计",
@@ -2278,8 +2366,9 @@ class MainWindow(QMainWindow):
             "",
             f"{combined_subsidy_total:.2f}",
             f"{private_subsidy_total:.2f}",
+            format_mileage(private_mileage_total),
         ]
-        total_values = ["总计", "", f"{grand_total:.2f}", "", "", "", "", "", "", "", "", ""]
+        total_values = ["总计", "", f"{grand_total:.2f}", "", "", "", "", "", "", "", "", "", ""]
 
         for column_index, value in enumerate(subtotal_values):
             self.date_table.setItem(subtotal_row, column_index, self._build_date_table_item(value, editable=False, summary=True))
@@ -2290,6 +2379,10 @@ class MainWindow(QMainWindow):
             if subtotal_item is not None:
                 subtotal_item.setBackground(QBrush(SUBTOTAL_ROW_COLOR))
         self.date_table.resizeRowsToContents()
+        # 里程表头含单位、占两行；按实际字号保留至少三行，避免遮住小计/总计。
+        header_height = max(self.date_table.horizontalHeader().height(), self.date_table.horizontalHeader().sizeHint().height())
+        visible_rows_height = sum(self.date_table.rowHeight(row) for row in range(min(self.date_table.rowCount(), 3)))
+        self.date_table.setMinimumHeight(max(120, header_height + visible_rows_height + self.date_table.frameWidth() * 2 + self.date_table.horizontalScrollBar().sizeHint().height()))
 
         self.updating_date_table = False
 
@@ -2319,9 +2412,17 @@ class MainWindow(QMainWindow):
         existing_dates = {self.date_table.item(row, 0).text().strip() for row in range(self._date_data_row_count())}
         return {date: amounts for date, amounts in totals.items() if date in existing_dates}
 
+    def _matched_private_car_mileage(self) -> dict[str, float]:
+        if not self.private_car_checkbox.isChecked():
+            return {}
+        mileage = self.private_car_widget.collect_daily_mileage()
+        existing_dates = {self.date_table.item(row, 0).text().strip() for row in range(self._date_data_row_count())}
+        return {date: distance for date, distance in mileage.items() if date in existing_dates}
+
     def _apply_private_car_totals(self) -> None:
         # 只更新汇总表中日期完全对应的行，不按行号匹配，也不自动新增日期。
         totals = self._matched_private_car_totals()
+        mileage = self._matched_private_car_mileage()
         seen = set()
         for row in range(self._date_data_row_count()):
             date = self.date_table.item(row, 0).text().strip()
@@ -2343,17 +2444,29 @@ class MainWindow(QMainWindow):
                     toll_item.setToolTip("")
                     if self.manual_summary_mode:
                         toll_item.setFlags(toll_item.flags() | Qt.ItemIsEditable)
-                value = ""
+                value = "0.00"
             self.date_table.setItem(row, PRIVATE_CAR_SUMMARY_COLUMN, self._build_date_table_item(value, editable=False))
+            distance = mileage.get(date, 0.0) if date not in seen else 0.0
+            mileage_item = self._build_date_table_item(format_mileage(distance), editable=False)
+            mileage_item.setToolTip("自动同步同日私车行驶里程（结束里程－出发里程），单位：公里；不计入任何金额计算。")
+            self.date_table.setItem(row, PRIVATE_CAR_MILEAGE_COLUMN, mileage_item)
             seen.add(date)
         if self.current_result is not None:
             self.current_result.private_car_daily_totals = totals
+            self.current_result.private_car_daily_mileage = mileage
 
     def _on_date_table_cell_changed(self, row_index: int, column_index: int) -> None:
         if self.updating_date_table or row_index >= self._date_data_row_count():
             return
         if not self.manual_summary_mode and column_index not in {3, 9, 10}:
             return
+        if column_index == TRIP_SUBSIDY_COLUMN:
+            # 用户输入包括清空和设为0，都必须优先于默认补贴。
+            self.updating_date_table = True
+            try:
+                self.date_table.item(row_index, column_index).setData(Qt.UserRole, False)
+            finally:
+                self.updating_date_table = False
         self._refresh_date_totals()
         if self.manual_summary_mode:
             self.status_bar.showMessage("手动汇总已修改，请点击“确认补贴/出租车”更新打印汇总清单。")
@@ -2459,6 +2572,9 @@ class MainWindow(QMainWindow):
         if is_holiday is not None and is_holiday(actual_date):
             return "假日"
         return "平日"
+
+    def _default_trip_subsidy(self, day_type: str) -> float:
+        return self.trip_subsidy_settings.amount_for_day_type(day_type)
 
     def _get_subsidy_amount(self) -> float:
         self._sync_date_manual_values()
@@ -2576,6 +2692,7 @@ class MainWindow(QMainWindow):
         if self.current_result is None or not self.current_result.applied:
             return
         self.current_result.private_car_daily_totals = self._matched_private_car_totals()
+        self.current_result.private_car_daily_mileage = self._matched_private_car_mileage()
         self._sync_date_manual_values()
         export_summary_sheet(
             self.current_result,

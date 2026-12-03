@@ -469,6 +469,22 @@ def derive_invoice_category(text: str, attachment_name: str, vendor: str) -> str
             return "网约车"
         return "网约车行程单"
 
+    # 项目明细比全文中的交通关键词更可靠。酒店地址可能包含“高铁数字
+    # 未来城”，旧文件名也可能带“火车票”；不能让这些弱特征覆盖住宿项目。
+    # 只接受发票标题配合税收分类项目或住宿金额税率行，不以“酒店”二字
+    # 提前分类，避免真实火车票中附带酒店/住宿备注时被反向误判。
+    has_invoice_title = re.search(
+        r"(?:电子发票|全电发票|数电发票|增值税(?:电子)?(?:专用|普通)发票)",
+        text,
+        re.IGNORECASE,
+    )
+    has_lodging_item = re.search(
+        r"\*(?:[^*]{1,40}\*)?\s*(?:住宿服务|住宿费|客房费|房费)",
+        text,
+    )
+    if has_invoice_title and (has_lodging_item or extract_lodging_line_amounts(text)):
+        return "住宿票"
+
     if re.search(r"(?:电子发票|全电发票|数电发票)", text, re.IGNORECASE) and re.search(
         r"(?:交通运输服务|客运服务费|客运服务|网约车服务|出租汽车客运服务)",
         text,
